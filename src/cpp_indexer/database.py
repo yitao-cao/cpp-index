@@ -25,6 +25,13 @@ class IndexDatabase:
         if self.conn is None:
             self.conn = sqlite3.connect(self.db_path)
             self.conn.row_factory = sqlite3.Row
+            # Performance optimizations
+            cursor = self.conn.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA cache_size=-64000")  # 64MB cache
+            cursor.execute("PRAGMA temp_store=MEMORY")
+            cursor.execute("PRAGMA mmap_size=268435456")  # 256MB mmap
         return self.conn
 
     def close(self):
@@ -157,29 +164,43 @@ class IndexDatabase:
         return cursor.lastrowid
 
     def insert_functions(self, functions: list[FunctionInfo]):
-        """Batch insert functions."""
+        """Batch insert functions without committing (for use within transactions)."""
+        if not functions:
+            return
         conn = self._get_conn()
         cursor = conn.cursor()
 
-        for func in functions:
-            cursor.execute("""
-                INSERT INTO functions
-                (name, file_path, start_line, end_line, code, return_type, parameters, is_definition, callees, structs_used)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                func.name,
-                func.file_path,
-                func.start_line,
-                func.end_line,
-                func.code,
-                func.return_type,
-                func.parameters,
-                1 if func.is_definition else 0,
-                json.dumps(func.callees),
-                json.dumps(func.structs_used),
-            ))
+        data = [
+            (
+                f.name,
+                f.file_path,
+                f.start_line,
+                f.end_line,
+                f.code,
+                f.return_type,
+                f.parameters,
+                1 if f.is_definition else 0,
+                json.dumps(f.callees),
+                json.dumps(f.structs_used),
+            )
+            for f in functions
+        ]
 
-        conn.commit()
+        cursor.executemany("""
+            INSERT INTO functions
+            (name, file_path, start_line, end_line, code, return_type, parameters, is_definition, callees, structs_used)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, data)
+
+    def begin_transaction(self):
+        """Begin a transaction."""
+        conn = self._get_conn()
+        conn.execute("BEGIN")
+
+    def commit(self):
+        """Commit current transaction."""
+        if self.conn:
+            self.conn.commit()
 
     def get_function(self, name: str) -> Optional[FunctionInfo]:
         """Get a function by name (returns definition if available)."""
@@ -348,6 +369,35 @@ class IndexDatabase:
 
         conn.commit()
 
+    def remove_files_data_batch(self, file_paths: list[str]):
+        """Remove all data for multiple files in one transaction."""
+        if not file_paths:
+            return
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        placeholders = ",".join("?" * len(file_paths))
+
+        cursor.execute(f"DELETE FROM functions WHERE file_path IN ({placeholders})", file_paths)
+        cursor.execute(f"DELETE FROM struct_accesses WHERE file_path IN ({placeholders})", file_paths)
+        cursor.execute(f"DELETE FROM structs WHERE file_path IN ({placeholders})", file_paths)
+
+    def mark_files_parsed_batch(self, file_mtimes: list[tuple[str, float]]):
+        """Mark multiple files as parsed.
+
+        Args:
+            file_mtimes: List of (file_path, last_modified) tuples
+        """
+        if not file_mtimes:
+            return
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        cursor.executemany("""
+            INSERT OR REPLACE INTO files (file_path, last_modified)
+            VALUES (?, ?)
+        """, file_mtimes)
+
     def clear(self):
         """Clear all data from the database."""
         conn = self._get_conn()
@@ -442,10 +492,10 @@ class IndexDatabase:
         """Insert a struct definition into the database."""
         conn = self._get_conn()
         cursor = conn.cursor()
-        
+
         cursor.execute(
             """
-            INSERT OR REPLACE INTO structs 
+            INSERT OR REPLACE INTO structs
             (name, file_path, start_line, end_line, members, nested_structs, code)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
@@ -461,6 +511,35 @@ class IndexDatabase:
         )
         conn.commit()
         return cursor.lastrowid
+
+    def insert_structs_batch(self, structs: list[StructInfo]):
+        """Batch insert structs without committing (for use within transactions)."""
+        if not structs:
+            return
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        data = [
+            (
+                s.name,
+                s.file_path,
+                s.start_line,
+                s.end_line,
+                json.dumps(s.members),
+                json.dumps(s.nested_structs),
+                s.code,
+            )
+            for s in structs
+        ]
+
+        cursor.executemany(
+            """
+            INSERT OR REPLACE INTO structs
+            (name, file_path, start_line, end_line, members, nested_structs, code)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            data,
+        )
     
     def get_struct(self, name: str) -> Optional[StructInfo]:
         """Get a struct by name."""
@@ -500,15 +579,15 @@ class IndexDatabase:
         cursor.execute("SELECT * FROM structs ORDER BY name")
         return [self._row_to_struct(row) for row in cursor.fetchall()]
     
-    def insert_struct_access(self, access_chain: list[str], file_path: str, 
+    def insert_struct_access(self, access_chain: list[str], file_path: str,
                              line_number: int, function_name: str = None):
         """Insert a struct access pattern."""
         conn = self._get_conn()
         cursor = conn.cursor()
-        
+
         cursor.execute(
             """
-            INSERT INTO struct_accesses 
+            INSERT INTO struct_accesses
             (access_chain, file_path, line_number, function_name)
             VALUES (?, ?, ?, ?)
             """,
@@ -520,6 +599,36 @@ class IndexDatabase:
             ),
         )
         conn.commit()
+
+    def insert_struct_accesses_batch(self, accesses: list[dict]):
+        """Batch insert struct accesses without committing.
+
+        Args:
+            accesses: List of dicts with keys: access_chain, file_path, line_number, function_name
+        """
+        if not accesses:
+            return
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        data = [
+            (
+                ".".join(a["access_chain"]) if isinstance(a["access_chain"], list) else a["access_chain"],
+                a["file_path"],
+                a["line_number"],
+                a.get("function_name"),
+            )
+            for a in accesses
+        ]
+
+        cursor.executemany(
+            """
+            INSERT INTO struct_accesses
+            (access_chain, file_path, line_number, function_name)
+            VALUES (?, ?, ?, ?)
+            """,
+            data,
+        )
     
     def get_struct_accesses(self, struct_name: str = None) -> list[dict]:
         """Get struct accesses, optionally filtered by struct name."""

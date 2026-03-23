@@ -33,15 +33,20 @@ def main():
     default=True,
     help="Incremental indexing (only modified files) or full rebuild",
 )
+@click.option(
+    "--parallel/--sequential",
+    default=True,
+    help="Use parallel processing (default: parallel)",
+)
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
-def build(project_path: str, output: str, incremental: bool, verbose: bool):
+def build(project_path: str, output: str, incremental: bool, parallel: bool, verbose: bool):
     """Build an index for a C/C++ project.
 
     PROJECT_PATH is the path to the C/C++ project directory.
     """
     try:
         indexer = Indexer(output)
-        stats = indexer.build_index(project_path, incremental=incremental, verbose=verbose)
+        stats = indexer.build_index(project_path, incremental=incremental, parallel=parallel, verbose=verbose)
         indexer.close()
 
         console.print("\n[bold]Index Statistics:[/bold]")

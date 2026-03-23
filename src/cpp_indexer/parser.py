@@ -5,8 +5,18 @@ import tree_sitter_cpp as tscpp
 from pathlib import Path
 from tree_sitter import Language, Parser
 from typing import Optional
+from dataclasses import dataclass
 
 from .models import FunctionInfo, StructInfo, StructMemberAccess
+
+
+@dataclass
+class ParseResult:
+    """Result of parsing a single file."""
+    file_path: str
+    functions: list[FunctionInfo]
+    structs: list[StructInfo]
+    struct_accesses: list[dict]  # List of {access_chain, line_number, function_name}
 
 
 class CppParser:
@@ -64,6 +74,86 @@ class CppParser:
         )
 
         return functions
+
+    def parse_file_complete(self, file_path: str) -> ParseResult:
+        """Parse a file once and extract structs, functions, and struct accesses.
+
+        This is more efficient than calling parse_structs and parse_file separately
+        because it reads the file only once.
+        """
+        path = Path(file_path)
+        if not path.exists():
+            return ParseResult(file_path=file_path, functions=[], structs=[], struct_accesses=[])
+
+        with open(path, "rb") as f:
+            source_code = f.read()
+
+        parser = self.get_parser(file_path)
+        tree = parser.parse(source_code)
+
+        abs_path = str(path.absolute())
+        functions = []
+        structs = []
+
+        # Extract both structs and functions in a single traversal
+        self._extract_all(tree.root_node, source_code, abs_path, functions, structs)
+
+        # Build struct_accesses list from functions
+        struct_accesses = []
+        for func in functions:
+            for access in func.struct_accesses:
+                struct_accesses.append({
+                    "access_chain": access.access_chain,
+                    "file_path": abs_path,
+                    "line_number": access.line_number,
+                    "function_name": func.name,
+                })
+
+        return ParseResult(
+            file_path=abs_path,
+            functions=functions,
+            structs=structs,
+            struct_accesses=struct_accesses,
+        )
+
+    def _extract_all(
+        self,
+        node,
+        source_code: bytes,
+        file_path: str,
+        functions: list[FunctionInfo],
+        structs: list[StructInfo],
+    ):
+        """Recursively extract both functions and structs in a single traversal."""
+        # Handle struct definition
+        if node.type == "struct_specifier":
+            struct_info = self._parse_struct_definition(node, source_code, file_path)
+            if struct_info:
+                structs.append(struct_info)
+            # Continue to check for nested items
+        elif node.type == "type_definition":
+            struct_info = self._parse_typedef_struct(node, source_code, file_path)
+            if struct_info:
+                structs.append(struct_info)
+            return
+
+        # Handle function definition
+        if node.type == "function_definition":
+            func_info = self._parse_function_definition(node, source_code, file_path)
+            if func_info:
+                functions.append(func_info)
+            return
+
+        # Handle function declaration
+        if node.type == "declaration":
+            func_info = self._parse_function_declaration(node, source_code, file_path)
+            if func_info:
+                functions.append(func_info)
+            return
+
+        # Recurse into children
+        for child in node.children:
+            self._extract_all(child, source_code, file_path, functions, structs)
 
     def _extract_functions(
         self,

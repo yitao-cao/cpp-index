@@ -1,37 +1,53 @@
 """Main indexer module for C/C++ code."""
 
 import os
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from functools import partial
 from pathlib import Path
 from typing import Optional
 
 from rich.console import Console
-from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 
 from .database import IndexDatabase
 from .models import FunctionInfo, IndexStats
-from .parser import CppParser
+from .parser import CppParser, ParseResult
 
 console = Console()
+
+# Batch size for database commits
+BATCH_SIZE = 100
+# Number of worker processes (None = auto)
+NUM_WORKERS = None
+
+
+def _parse_file_worker(file_path: str) -> ParseResult:
+    """Worker function for parallel file parsing."""
+    parser = CppParser()
+    return parser.parse_file_complete(file_path)
 
 
 class Indexer:
     """Main indexer class for C/C++ projects."""
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, num_workers: Optional[int] = NUM_WORKERS):
         """Initialize the indexer.
 
         Args:
             db_path: Path to the SQLite database file.
+            num_workers: Number of parallel workers (None for auto).
         """
         self.db_path = db_path
         self.db = IndexDatabase(db_path)
         self.parser = CppParser()
+        self.num_workers = num_workers
 
     def build_index(
         self,
         project_path: str,
         incremental: bool = True,
         verbose: bool = False,
+        parallel: bool = True,
     ) -> IndexStats:
         """Build an index for a C/C++ project.
 
@@ -39,6 +55,7 @@ class Indexer:
             project_path: Path to the C/C++ project directory.
             incremental: If True, only re-parse modified files.
             verbose: If True, print detailed progress.
+            parallel: If True, use parallel processing.
 
         Returns:
             IndexStats with indexing statistics.
@@ -76,86 +93,14 @@ class Indexer:
             console.print("[green]Index is up to date.[/green]")
             return self.db.get_stats()
 
-        # First pass: Parse all struct definitions
-        total_structs = 0
-        console.print("[dim]Pass 1: Parsing struct definitions...[/dim]")
+        # Parse all files (parallel or sequential)
+        if parallel and len(files_to_parse) > 1:
+            results = self._parse_files_parallel(files_to_parse, verbose)
+        else:
+            results = self._parse_files_sequential(files_to_parse, verbose)
 
-        with Progress(
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-            TextColumn("({task.completed}/{task.total})"),
-            TimeElapsedColumn(),
-            console=console,
-        ) as progress:
-            task = progress.add_task("Parsing structs", total=len(files_to_parse))
-
-            for file_path in files_to_parse:
-                try:
-                    # Remove old struct data for this file
-                    self.db.remove_file_structs(file_path)
-
-                    structs = self.parser.parse_structs(file_path)
-                    for struct in structs:
-                        self.db.insert_struct(struct)
-                        total_structs += 1
-
-                    if verbose and structs:
-                        console.print(f"  [dim]{file_path}[/dim]: {len(structs)} structs")
-
-                except Exception as e:
-                    console.print(f"[red]Error parsing structs in {file_path}: {e}[/red]")
-
-                progress.advance(task)
-
-        # Second pass: Parse functions and struct accesses
-        total_functions = 0
-        total_accesses = 0
-
-        with Progress(
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-            TextColumn("({task.completed}/{task.total})"),
-            TimeElapsedColumn(),
-            console=console,
-        ) as progress:
-            task = progress.add_task("Parsing functions", total=len(files_to_parse))
-
-            for file_path in files_to_parse:
-                try:
-                    # Remove old data for this file
-                    self.db.remove_file_functions(file_path)
-
-                    # Parse the file
-                    functions = self.parser.parse_file(file_path)
-
-                    # Store functions and their struct accesses
-                    for func in functions:
-                        self.db.insert_function(func)
-                        for access in func.struct_accesses:
-                            self.db.insert_struct_access(
-                                access.access_chain,
-                                file_path,
-                                access.line_number,
-                                func.name,
-                            )
-                            total_accesses += 1
-
-                    # Mark file as parsed
-                    last_modified = os.path.getmtime(file_path)
-                    self.db.mark_file_parsed(file_path, last_modified)
-
-                    total_functions += len(functions)
-
-                    if verbose:
-                        access_count = sum(len(f.struct_accesses) for f in functions)
-                        console.print(f"  [dim]{file_path}[/dim]: {len(functions)} functions, {access_count} accesses")
-
-                except Exception as e:
-                    console.print(f"[red]Error parsing {file_path}: {e}[/red]")
-
-                progress.advance(task)
+        # Batch write to database
+        self._write_results_batch(results)
 
         # Store project path in metadata
         self.db.set_metadata("project_path", str(project_path))
@@ -169,14 +114,119 @@ class Indexer:
         self._infer_structs_for_functions()
 
         stats = self.db.get_stats()
-        stats.total_structs = total_structs
-        stats.total_struct_accesses = total_accesses
+        total_structs = len([r for r in results if r.structs])
+        total_structs = sum(len(r.structs) for r in results)
+        total_accesses = sum(len(r.struct_accesses) for r in results)
+
         console.print(
             f"[green]Indexed {stats.total_functions} functions, {total_structs} structs, "
             f"{total_accesses} struct accesses from {stats.total_files} files.[/green]"
         )
 
         return stats
+
+    def _parse_files_parallel(self, files: list[str], verbose: bool) -> list[ParseResult]:
+        """Parse files in parallel using multiprocessing."""
+        results = []
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+            TextColumn("({task.completed}/{task.total})"),
+            TimeElapsedColumn(),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Parsing files", total=len(files))
+
+            with ProcessPoolExecutor(max_workers=self.num_workers) as executor:
+                futures = {executor.submit(_parse_file_worker, f): f for f in files}
+
+                for future in as_completed(futures):
+                    file_path = futures[future]
+                    try:
+                        result = future.result()
+                        results.append(result)
+                        if verbose:
+                            console.print(
+                                f"  [dim]{file_path}[/dim]: "
+                                f"{len(result.functions)} functions, {len(result.structs)} structs"
+                            )
+                    except Exception as e:
+                        console.print(f"[red]Error parsing {file_path}: {e}[/red]")
+
+                    progress.advance(task)
+
+        return results
+
+    def _parse_files_sequential(self, files: list[str], verbose: bool) -> list[ParseResult]:
+        """Parse files sequentially (fallback for small projects or disabled parallel)."""
+        results = []
+
+        with Progress(
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+            TextColumn("({task.completed}/{task.total})"),
+            TimeElapsedColumn(),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Parsing files", total=len(files))
+
+            for file_path in files:
+                try:
+                    result = self.parser.parse_file_complete(file_path)
+                    results.append(result)
+                    if verbose:
+                        console.print(
+                            f"  [dim]{file_path}[/dim]: "
+                            f"{len(result.functions)} functions, {len(result.structs)} structs"
+                        )
+                except Exception as e:
+                    console.print(f"[red]Error parsing {file_path}: {e}[/red]")
+
+                progress.advance(task)
+
+        return results
+
+    def _write_results_batch(self, results: list[ParseResult]):
+        """Write parse results to database in batches."""
+        console.print("[dim]Writing to database...[/dim]")
+
+        # Collect all data first
+        all_functions = []
+        all_structs = []
+        all_accesses = []
+        file_mtimes = []
+
+        for result in results:
+            all_functions.extend(result.functions)
+            all_structs.extend(result.structs)
+            all_accesses.extend(result.struct_accesses)
+
+            try:
+                mtime = os.path.getmtime(result.file_path)
+                file_mtimes.append((result.file_path, mtime))
+            except OSError:
+                pass
+
+        # Remove old data for these files
+        file_paths = [r.file_path for r in results]
+        self.db.begin_transaction()
+        try:
+            self.db.remove_files_data_batch(file_paths)
+
+            # Batch insert
+            self.db.insert_structs_batch(all_structs)
+            self.db.insert_functions(all_functions)
+            self.db.insert_struct_accesses_batch(all_accesses)
+            self.db.mark_files_parsed_batch(file_mtimes)
+
+            self.db.commit()
+        except Exception as e:
+            self.db.conn.rollback()
+            raise e
 
     def _find_source_files(self, project_path: Path) -> list[str]:
         """Find all C/C++ source files in a project."""
